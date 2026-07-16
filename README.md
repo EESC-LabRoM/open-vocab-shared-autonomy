@@ -6,11 +6,9 @@ The stack implements vision-based shared-control teleoperation of a quadruped mo
 
 ## Video
 
-[Watch the demonstration video](https://drive.google.com/file/d/1C962rltk_xPM-4pfOvlf88CGkEJcCKJg/view)
+[![Video: Open-Vocabulary Shared Autonomy for Robotic Manipulation](https://img.youtube.com/vi/UNAeSZh0kCU/maxresdefault.jpg)](https://www.youtube.com/watch?v=UNAeSZh0kCU)
 
-The full demonstration includes the industrial valve manipulation and
-pick-and-place tasks, the collision avoidance stress test, and autonomous
-execution.
+*Click the thumbnail to watch the full demonstration, including the industrial valve manipulation and pick-and-place tasks, the collision avoidance stress test, and autonomous execution.*
 
 ## Framework overview
 
@@ -235,4 +233,18 @@ tracks upstream `main`.
 
 The VLM, SAM 2, and MediaPipe models are pulled at build time by the Docker
 images and the Python requirements, not vendored here.
+
+## Citation
+
+If you use this code in your research, please cite the paper:
+
+```bibtex
+@article{openvocab_shared_autonomy_2026,
+  title   = {From Perception to Assistance: Open-Vocabulary Shared Autonomy for Robotic Manipulation},
+  author  = {},
+  journal = {arXiv preprint},
+  year    = {2026},
+  note    = {Submitted to IEEE Robotics and Automation Letters}
+}
+```
 
