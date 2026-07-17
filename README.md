@@ -201,6 +201,12 @@ give it a few GB of free disk, as that dependency set is large.
 
 ## Isaac Sim locomanipulation demo
 
+![Sim teleoperation: the arm mirrors the operator](docs/sim_teleop_demo.gif)
+
+Vision-based teleoperation in simulation (2.5x speed): a virtual ZED camera
+observes the operator character, the wrist detector decodes the arm motion, and
+the Spot arm mirrors it in real time.
+
 `isaac-sim_ws/spot_warehouse/` is a self-contained Isaac Sim application that
 spawns Spot with the arm in a cluttered warehouse and drives it with the
 locomanipulation policy (a self-contained TorchScript module shipped at
@@ -217,8 +223,13 @@ docker compose exec isaac-sim bash
 # optionally: --policy <path/to/policy.pt>, --obs-mode {loco,arm}
 ```
 
-See `isaac-sim_ws/spot_warehouse/README.md` for details and attribution
-(the app derives from the Apache-2.0 IsaacRobotics project).
+The operator-mirroring loop shown in the GIF above is reproduced with the
+`--zed-operator` flag, which adds the virtual operator and ZED camera to the
+scene. It needs one external dependency (the Stereolabs ZED Isaac Sim extension)
+and is driven by dragging the operator's wrist target in the viewport. See the
+"Teleoperation demo (operator mirroring)" section of
+`isaac-sim_ws/spot_warehouse/README.md` for the full setup, along with details
+and attribution (the app derives from the Apache-2.0 IsaacRobotics project).
 
 ## Dependencies (pinned)
 
@@ -234,6 +245,7 @@ tracks upstream `main`.
 | [spot_ros2](https://github.com/rai-opensource/spot_ros2) | `main` | robot driver (pulls `spot_wrapper`, `spot_description`, `synchros2`) |
 | [zed-ros2-wrapper](https://github.com/stereolabs/zed-ros2-wrapper) | `e9f5490` (humble-v4.2.5 line) | operator camera |
 | [zed-ros2-interfaces](https://github.com/stereolabs/zed-ros2-interfaces) | `cfffb88` (5.0.1+) | ZED message definitions |
+| [zed-isaac-sim](https://github.com/stereolabs/zed-isaac-sim) | `v4.2.1` | virtual ZED camera for the Isaac Sim teleop demo (uses Git LFS) |
 | Qwen3-VL-4B-Instruct | via vLLM (see `docker-compose.yaml`) | open-vocabulary grounding |
 | SAM 2.1 (tiny) | via `ultralytics` | promptable video segmentation |
 | MediaPipe Pose / Hands / Gestures | `mediapipe` | operator tracking |
