@@ -4,6 +4,8 @@ Code release for the paper *"From Perception to Assistance: Open-Vocabulary Shar
 
 The stack implements vision-based shared-control teleoperation of a quadruped mobile manipulator (Boston Dynamics Spot with the 6-DoF Spot Arm). A calibration-free camera interface decodes operator intent, an open-vocabulary perception pipeline grounds a free-form text prompt into a 3D grasp frame, and a GPU-accelerated model-predictive controller tracks the (potential-field assisted) reference under self- and environment-collision constraints built from onboard volumetric mapping. An autonomous mode can be gesture-triggered to complete the grasp on the same grounded target.
 
+Project page: [https://perception-to-assistance.github.io](https://perception-to-assistance.github.io)
+
 ## Video
 
 [![Video: Open-Vocabulary Shared Autonomy for Robotic Manipulation](https://img.youtube.com/vi/UNAeSZh0kCU/maxresdefault.jpg)](https://www.youtube.com/watch?v=UNAeSZh0kCU)
@@ -262,12 +264,14 @@ network access.
 If you use this code in your research, please cite the paper:
 
 ```bibtex
-@article{openvocab_shared_autonomy_2026,
-  title   = {From Perception to Assistance: Open-Vocabulary Shared Autonomy for Robotic Manipulation},
-  author  = {},
-  journal = {arXiv preprint},
-  year    = {2026},
-  note    = {Submitted to IEEE Robotics and Automation Letters}
+@misc{dasilva2026perceptionassistanceopenvocabularyshared,
+      title={From Perception to Assistance: Open-Vocabulary Shared Autonomy for Robotic Manipulation}, 
+      author={Murilo Vinicius da Silva and Ricardo V. Godoy and Juliano Negri and Gustavo J. G. Lahr and Ranulfo Bezerra and Marcelo Becker},
+      year={2026},
+      eprint={2607.17323},
+      archivePrefix={arXiv},
+      primaryClass={cs.RO},
+      url={https://arxiv.org/abs/2607.17323}, 
 }
 ```
 
