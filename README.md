@@ -8,7 +8,7 @@ Project page: [https://perception-to-assistance.github.io](https://perception-to
 
 ## Video
 
-[![Video: Open-Vocabulary Shared Autonomy for Robotic Manipulation](https://img.youtube.com/vi/UNAeSZh0kCU/maxresdefault.jpg)](https://www.youtube.com/watch?v=UNAeSZh0kCU)
+[![Video: Open-Vocabulary Shared Autonomy for Robotic Manipulation](https://img.youtube.com/vi/mSapbgkS7Kg/maxresdefault.jpg)](https://www.youtube.com/watch?v=mSapbgkS7Kg)
 
 *Click the thumbnail to watch the full demonstration, including the industrial valve manipulation and pick-and-place tasks, the collision avoidance stress test, and autonomous execution.*
 
