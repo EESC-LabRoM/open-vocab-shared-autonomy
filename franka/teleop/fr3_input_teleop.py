@@ -31,6 +31,7 @@ import signal
 import struct
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -152,7 +153,7 @@ class Fr3JoyTeleop(Node):
         self.zed_gesture, self.zed_gesture_stamp = None, -1
         self.grip_candidate, self.grip_since, self.grip_frames = None, 0., 0
         self.grip_last, self.grip_sent, self.grip_time = None, -1, 0.
-        self.zed_phase, self.zed_note = "idle", "Clique Start teleop ZED"
+        self.zed_phase, self.zed_note = "idle", "Click Start teleop ZED"
         self.zed_deadline, self.zed_loss_since = 0., None
         self.zed_stable, self.zed_stable_stamp = [], -1
         self.zed_loss_sample=None
@@ -165,7 +166,7 @@ class Fr3JoyTeleop(Node):
         # target from wherever it is, limited only by max_lead / speed caps / workspace box).
         self.zed_position_absolute=False
         self.zed_require_roll = bool(P("zed_require_roll", True))
-        self.home_script = str(P("home_script", str(Path(__file__).with_name("fr3_home_safe.py"))))
+        self.home_script = str(P("home_script", str(Path(__file__).resolve().parents[1] / "control" / "fr3_home.py")))
         self.ctrl_active, self.ctrl_checked = False, 0.0
         self.rate = float(P("rate", 50.0))
         self.joy_device = P("joy_device", "")
@@ -322,7 +323,7 @@ class Fr3JoyTeleop(Node):
     def _zed_status(self):
         controller_reason=self._zed_controller_ready()
         if controller_reason is None and self.zed_note==getattr(self,'zed_controller_note',None):
-            self.zed_note="ZED ativa" if self.zed_phase=="active" else "Controle parado · clique Start teleop ZED"
+            self.zed_note="ZED active" if self.zed_phase=="active" else "Control stopped · click Start teleop ZED"
             self.zed_controller_note=None
         self.zed_status_pub.publish(String(data=json.dumps(dict(
             tracking=bool(self._zed_live()), reason=self._zed_ready(), controller_reason=controller_reason, start_reason=self._zed_start_ready(), orientation_mode=self.zed_orientation_mode, rotation_mapping=self.zed_rotation_mapping, orientation_reference=self.zed_orientation_reference, reference_mismatch=self.zed_reference_mismatch, control_backend="curobo" if self.mpc_routed else "cartesian", mapping_profile=self.zed_mapping_profile, exercise_profile=self.zed_review_exercise, translation_gain=self.zed_scale,
@@ -557,7 +558,7 @@ class Fr3JoyTeleop(Node):
                 lines = Path(self.home_output.name).read_text().splitlines()
                 summary = next((line.split("HOME FAILED:",1)[1].strip() for line in reversed(lines) if "HOME FAILED:" in line), None)
             except (OSError, AttributeError): summary = None
-            self.home_result = "Home concluído · controle parado" if code == 0 else f"Home falhou: {summary or ('exit ' + str(code))}"
+            self.home_result = "Home done · control stopped" if code == 0 else f"Home failed: {summary or ('exit ' + str(code))}"
             self.zed_note = self.home_result
             if self.home_output is not None: self.home_output.close(); self.home_output = None
             self.get_logger().info(self.home_result)
@@ -570,13 +571,13 @@ class Fr3JoyTeleop(Node):
         self.disengage()
         script = self.home_script
         try:
-            self.home_output = open("/runs/fr3-zed-home.log", "w")
+            self.home_output = open(Path(tempfile.gettempdir()) / "fr3_home.log", "w")
             self.home_proc = subprocess.Popen(["python3", script], stdout=self.home_output, stderr=subprocess.STDOUT)
             self.home_result = None
         except OSError as e:
             if self.home_output is not None: self.home_output.close(); self.home_output = None
             return False, f"could not start fr3_home.py: {e}"
-        self.get_logger().warn("HOME started: Cartesian return with orientation and following guards; Back aborts")
+        self.get_logger().warn("HOME started: joint-space move; Back aborts")
         return True, "home started"
 
     def _abort_home(self):
@@ -600,10 +601,10 @@ class Fr3JoyTeleop(Node):
         self.auto_grasp.cancel()
         self.disengage()
         self._abort_home()
-        return True, "Controle parado"
+        return True, "Control stopped"
 
     def start_zed(self):
-        if self._home_running(): return False, "Home em andamento"
+        if self._home_running(): return False, "Home in progress"
         if self.input_source=="zed" and (self.engaged or self.zed_phase=="calibrating"):return True,self.zed_note
         # Source selection and calibration belong to one ROS callback, not two browser requests.
         from rclpy.parameter import Parameter
@@ -614,7 +615,7 @@ class Fr3JoyTeleop(Node):
                 control.sendto(b'{"action":"calibrate_arm","version":1}',('127.0.0.1',self.zed_calibration_port))
             self.zed_sample=None;self.zed_received=0.;self.roll_received=0.
         self.home_result = None
-        self.zed_phase, self.zed_note = "calibrating", "Calibrando: mostre ombro, cotovelo e punho direitos; depois mantenha a mão parada"
+        self.zed_phase, self.zed_note = "calibrating", "Calibrating: show the right shoulder, elbow and wrist; then hold the hand still"
         self.zed_deadline = time.monotonic() + 60.
         self.zed_stable_stamp = self.zed_stamp  # only frames captured AFTER this click may arm
         self.zed_stable = []
@@ -649,7 +650,7 @@ class Fr3JoyTeleop(Node):
         if self.zed_phase != "calibrating": return
         if now > self.zed_deadline:
             self.disengage()
-            self.zed_note = "Calibração expirou. Mostre ombros e mão direita; clique Start novamente."
+            self.zed_note = "Calibration timed out. Show the shoulders and the right hand; click Start again."
             return
         why=self._zed_ready()
         if why:
@@ -658,7 +659,7 @@ class Fr3JoyTeleop(Node):
         if self._stable_zed(now):
             off=self._engage_turn()
             if off is not None and 0 < self.zed_engage_max_angle_deg < math.degrees(off):
-                self.zed_note=(f"Alinhe a mão com a garra: {math.degrees(off):.0f} deg difference "
+                self.zed_note=(f"Align the hand with the gripper: {math.degrees(off):.0f} deg difference "
                                f"(max {self.zed_engage_max_angle_deg:.0f} deg)")
                 return
             ok, why = self.engage_zed()
@@ -670,7 +671,7 @@ class Fr3JoyTeleop(Node):
         if self.input_source != "zed": return False, "Select ZED3 first"
         off=self._engage_turn()
         if off is not None and 0 < self.zed_engage_max_angle_deg < math.degrees(off):
-            return False, (f"Alinhe a mão com a garra: {math.degrees(off):.0f} deg difference "
+            return False, (f"Align the hand with the gripper: {math.degrees(off):.0f} deg difference "
                            f"(max {self.zed_engage_max_angle_deg:.0f} deg)")
         return self.engage()
 
@@ -816,7 +817,7 @@ class Fr3JoyTeleop(Node):
                 elif self.zed_orientation_valid:
                     self.zed_roll_ref = (q.copy(), zq.copy())
         if self.input_source == "zed":
-            self.zed_phase, self.zed_note = "active", "ZED ativa · translação e rotação 6D"
+            self.zed_phase, self.zed_note = "active", "ZED active · 6D translation and rotation"
             self.zed_loss_since = None
             self.zed_recovery_pair=None
             self.zed_loss_sample=None
@@ -825,7 +826,7 @@ class Fr3JoyTeleop(Node):
 
     def disengage(self):
         self.joystick_pending = None
-        self.zed_phase, self.zed_note = "idle", "Controle parado · clique Start teleop ZED"
+        self.zed_phase, self.zed_note = "idle", "Control stopped · click Start teleop ZED"
         self.zed_loss_since, self.zed_stable = None, []
         self.zed_loss_sample=None
         self.zed_roll_ref=None
@@ -992,18 +993,18 @@ class Fr3JoyTeleop(Node):
                 self.zed_loss_sample=(self.zed_sample[0].copy(),self.zed_sample[1].copy()) if self.zed_sample is not None else None
                 self.zed_stable, self.zed_stable_stamp = [], self.zed_stamp
                 self.zed_recovery_pair=None
-                self.zed_phase, self.zed_note = "paused", ("Pausado · aguardando punho atual para retomar" if self.zed_position_only_protocol else "Pausado · mostre a mão parada para retomar")
+                self.zed_phase, self.zed_note = "paused", ("Paused · waiting for the current wrist to resume" if self.zed_position_only_protocol else "Paused · show the hand still to resume")
                 self.grip_candidate, self.grip_frames = None, 0
             if self.zed_loss_since is not None:
                 if now-self.zed_loss_since > self.zed_recovery_timeout:
                     self.disengage()
-                    self.zed_note = f"Rastreamento perdido por {self.zed_recovery_timeout:g} s · clique Start para recalibrar"
+                    self.zed_note = f"Tracking lost for {self.zed_recovery_timeout:g} s · click Start to recalibrate"
                     return
                 if self._zed_live() and now-self.zed_loss_since<.8 and self.zed_loss_sample is not None:
                     p0,q0=self.zed_loss_sample;p1,q1=self.zed_sample
                     if np.linalg.norm(p1-p0)<.04 and (not self.zed_orientation_valid or qangle(q1,q0)<math.radians(12)):
                         self.zed_loss_since=None;self.zed_loss_sample=None
-                        self.zed_phase,self.zed_note="active","ZED ativa · perda breve recuperada"
+                        self.zed_phase,self.zed_note="active","ZED active · recovered from a brief loss"
                         return  # Fresh nearby sample; preserve the original hand/robot reference.
                 if self.zed_position_only_protocol:
                     if not self._recover_moving_zed():return
@@ -1014,7 +1015,7 @@ class Fr3JoyTeleop(Node):
                     if why.startswith("TCP outside workspace"):
                         # Keep holding while the measured arm settles back inside.
                         # The existing recovery timeout still ends a persistent violation.
-                        self.zed_note="Pausado · aguardando TCP dentro do limite de alcance"
+                        self.zed_note="Paused · waiting for the TCP to be within reach"
                     else:
                         self.disengage(); self.zed_note = why
                 return
@@ -1035,24 +1036,24 @@ class Fr3JoyTeleop(Node):
                     self.tgt_p=zp.copy()   # paper Eq. target_pose: the sender's base-frame reference, no anchor/remap/clip
                 if self.zed_position_only_protocol and not self.zed_orientation_valid:
                     self.tgt_q=self.cmd_q.copy();self.zed_rotation_pending=True
-                    self.zed_note="ZED ativa · seguindo punho, giro mantido"
+                    self.zed_note="ZED active · following the wrist, rotation held"
                 elif self.zed_position_only_protocol and self.zed_rotation_pending:
                     if self.zed_roll_ref is None:self.zed_roll_ref=(self.cmd_q.copy(), zq.copy())  # first valid roll after Start
                     self.zed_anchor=(ap, self.zed_roll_ref[0].copy(), zp0, self.zed_roll_ref[1].copy())
                     self.tgt_q=self.cmd_q.copy();self.zed_rotation_pending=False
-                    self.zed_note="ZED ativa · orientação recuperada sem salto"
+                    self.zed_note="ZED active · orientation recovered without a jump"
                 elif self.zed_mapping_profile=='review':
                     if self.zed_orientation_mode=='full_6d' and self.zed_rotation_mapping=='absolute' and self.zed_orientation_valid:
                         self.tgt_q=qmul(zq,HAND_TO_TOOL_ABSOLUTE)
-                        self.zed_note='ZED ativa · orientacao absoluta · '+self.zed_review_exercise
+                        self.zed_note='ZED active · absolute orientation · '+self.zed_review_exercise
                     else:
-                        self.tgt_q=review_q;self.zed_note='ZED ativa · mapeamento revisado · '+self.zed_review_exercise
+                        self.tgt_q=review_q;self.zed_note='ZED active · revised mapping · '+self.zed_review_exercise
                 elif self.zed_orientation_mode == "full_6d":
                     if self.zed_rotation_mapping=='absolute' and self.zed_orientation_valid:
                         self.tgt_q=qmul(zq,HAND_TO_TOOL_ABSOLUTE)
-                        self.zed_note="ZED ativa · orientacao absoluta 6D"
+                        self.zed_note="ZED active · absolute 6D orientation"
                     else:
-                        self.zed_note="ZED ativa · translação e rotação 6D"
+                        self.zed_note="ZED active · 6D translation and rotation"
                         # Both measured hand orientations are in base axes. Apply their
                         # spatial rotation on the LEFT of the robot's anchored orientation.
                         self.tgt_q = qmul(qmul(zq, zq0 * np.array([-1, -1, -1, 1])), aq)
