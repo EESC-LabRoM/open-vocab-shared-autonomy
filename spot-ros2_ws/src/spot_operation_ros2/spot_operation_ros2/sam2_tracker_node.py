@@ -7,7 +7,6 @@ import site
 import shutil
 import threading
 import time
-import uuid
 from collections import OrderedDict
 from pathlib import Path
 
@@ -94,7 +93,7 @@ def _prepare_snapshot_temp_dir() -> Path:
 if SAM2_AVAILABLE:
 
     class SAM2ROSVideoPredictor(SAM2VideoPredictor):
-        """SAM2VideoPredictor adapted for a ROS stream (numpy frame by frame)."""
+        """SAM2VideoPredictor adaptado para fluxo ROS (numpy frame a frame)."""
 
         def __init__(self, cfg=None, overrides=None, _callbacks=None):
             from ultralytics.utils import DEFAULT_CFG
@@ -203,7 +202,7 @@ def _load_sam_model():
         try:
             _sam_model = SAM(SAM2_MODEL_NAME)
         except Exception as e:
-            print(f"Failed to load SAM2: {e}")
+            print(f"Erro ao carregar SAM2: {e}")
             return None
     return _sam_model
 
@@ -228,7 +227,7 @@ def _load_sam_video_model():
                 }
             )
         except Exception as e:
-            print(f"Failed to load SAM2 tracker: {e}")
+            print(f"Erro ao carregar SAM2 tracker: {e}")
             return None
     return _sam_video_model
 
@@ -313,6 +312,27 @@ def select_best_mask_by_bbox_iou(masks, bbox, image_size):
     return best_idx
 
 
+def clamp_grasp_points(grasps_1000, w, h):
+    """0-1000 grasp points -> clamped pixel coords. Skips malformed entries."""
+    pts = []
+    for g in grasps_1000 or []:
+        if not isinstance(g, list) or len(g) < 2:
+            continue
+        gu = int((g[0] / 1000.0) * w)
+        gv = int((g[1] / 1000.0) * h)
+        pts.append([max(0, min(w - 1, gu)), max(0, min(h - 1, gv))])
+    return pts
+
+
+def accumulate_pending(existing, uv, cap):
+    """Grow the pending seed-pixel list: append new pixels, dedupe republishes
+    (tf_projection resends at 10 Hz), keep at most cap points."""
+    pts = list(existing) if existing else []
+    if uv not in pts and len(pts) < max(1, int(cap)):
+        pts.append(uv)
+    return pts
+
+
 # ---------------------------------------------------------------------------
 # Node
 # ---------------------------------------------------------------------------
@@ -350,6 +370,9 @@ class Sam2TrackerNode(Node):
         self.declare_parameter(
             "hand_deroll_min_deg", 3.0
         )  # deadband; below this = no warp
+        self.declare_parameter(
+            "show_deroll_debug", False
+        )  # pop the "Hand Upright (de-rolled)" cv2 window
         self.declare_parameter(
             "roll_reference_frame", "body"
         )  # gravity-up reference for the roll angle
@@ -450,7 +473,10 @@ class Sam2TrackerNode(Node):
         # How much a frame stamp may lag behind the TF lookup tnow and still be
         # accepted as "fresh enough" to init on. Image pipeline latency typically
         # puts the freshest frame ~200ms behind wall-clock when the TF was sampled.
-        self.declare_parameter("hand_seed_pixel_stamp_tolerance_s", 0.5)
+        # 2026-11-25: 0.5 -> 2.0. The "hand" camera is the STATIC ZED1 here; its frames arrive 0.25-0.45 s late and the
+        # tracker processes 1-3 Hz under load, while tnow advances with each 10 Hz republish -> the gate never passed and
+        # the retrigger hung.
+        self.declare_parameter("hand_seed_pixel_stamp_tolerance_s", 2.0)
         # Max allowed |TF-lookup stamp - RGB frame stamp| for a secondary seed
         # pixel to be accepted as fresh. Image pipeline latency on the real robot
         # is consistently 200-350ms, so anything tighter than ~500ms blocks init.
@@ -468,6 +494,7 @@ class Sam2TrackerNode(Node):
         self.declare_parameter("hand_iou_radius_px", 100.0)
         self.declare_parameter("hand_iou_min_overlap", 0.25)
         self.declare_parameter("hand_max_centroid_dist_px", 150.0)
+        self.declare_parameter("max_seed_points", 3)
 
         self._executor_threads = int(self.get_parameter("executor_threads").value)
         self.visualize = self.get_parameter("visualize").value
@@ -481,6 +508,7 @@ class Sam2TrackerNode(Node):
         self._hand_deroll_min_deg = float(
             self.get_parameter("hand_deroll_min_deg").value
         )
+        self._show_deroll_debug = bool(self.get_parameter("show_deroll_debug").value)
         self._roll_reference_frame = str(
             self.get_parameter("roll_reference_frame").value
         )
@@ -550,7 +578,9 @@ class Sam2TrackerNode(Node):
 
         # Pending seed pixel from tf_projection: deferred until the frame buffer catches up
         # to T_now (which may lag due to single-threaded spin blocking during _apply_seed_command)
-        self._pending_seed_pixel_uv = None  # (u, v) reprojected pixel
+        self._pending_seed_pixel_uv = (
+            []
+        )  # [(u, v)] reprojected pixels (multi-point seed)
         self._pending_seed_pixel_tnow = None  # sim_time (float) when TF was computed
         self._pending_seed_pixel_clock_t = (
             0.0  # node clock time (sec) when seed_pixel was queued
@@ -673,6 +703,7 @@ class Sam2TrackerNode(Node):
         self._secondary_seed_pixel_stale_ms = float(
             self.get_parameter("secondary_seed_pixel_stale_ms").value
         )
+        self._max_seed_points = max(1, int(self.get_parameter("max_seed_points").value))
         self._secondary_seed_depth_tol_m = float(
             self.get_parameter("secondary_seed_depth_tol_m").value
         )
@@ -798,6 +829,15 @@ class Sam2TrackerNode(Node):
             String,
             "/vlm/prompt_change_id",
             self._prompt_change_cb,
+            10,
+            callback_group=self.io_cb_group,
+        )
+        # Direct per-camera VLM seed: {"cam": "zed2", "bbox_1000": [x1,y1,x2,y2]} grounded on THAT
+        # camera's own image. Bypasses the reprojection from the main camera for the cold init.
+        self.create_subscription(
+            String,
+            "/perception/secondary_seed",
+            self._secondary_seed_cb,
             10,
             callback_group=self.io_cb_group,
         )
@@ -956,7 +996,7 @@ class Sam2TrackerNode(Node):
         if state == "RELOCALIZING" and not self._snapshot_taken:
             # A new VLM request is starting. Any pending seed pixel from a prior VLM
             # request is now obsolete. Clear it so we don't initialize on a stale seed.
-            self._pending_seed_pixel_uv = None
+            self._pending_seed_pixel_uv = []
             self._pending_seed_pixel_tnow = None
             # Retrigger: pause mask publishing and drop the cached mask so the per-frame
             # publisher emits nothing until the new init produces a mask. Also flip
@@ -1279,7 +1319,7 @@ class Sam2TrackerNode(Node):
         )
 
     def _synced_image_cb(self, rgb_msg: RosImage, depth_msg: RosImage):
-        """Receive a synchronized RGB+depth pair and store it for the tracking loop."""
+        """Recebe par RGB+depth sincronizado e armazena para o tracking loop."""
         self._synced_cb_count += 1
         try:
             cv_rgb = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="bgr8")
@@ -1303,11 +1343,13 @@ class Sam2TrackerNode(Node):
         # lookup while seeding is active, so by the time the velocity gate passes the pixel
         # used for init is <100 ms old. Gate on (a) a frame captured at/after the last TF
         # stamp and (b) camera velocity below the reinit gate.
-        if self._pending_seed_pixel_uv is not None:
-            # If tracking is already active, consume and discard the pending seed pixel.
+        if self._pending_seed_pixel_uv:
+            # If tracking is already active, consume and discard the pending seed pixels.
             # The continuous republisher sends at 10Hz — we must not re-init each time.
-            if self.tracking_active:
-                self._pending_seed_pixel_uv = None
+            # 2026-11-25: not while a retrigger is pending. A hand step in flight when the seed command arrived re-sets
+            # tracking_active=True (line ~2019); discarding here then deadlocked the retrigger.
+            if self.tracking_active and not self._hand_retrigger_pending:
+                self._pending_seed_pixel_uv = []
                 self._pending_seed_pixel_tnow = None
             else:
                 clock_now = self.get_clock().now().nanoseconds * 1e-9
@@ -1317,7 +1359,7 @@ class Sam2TrackerNode(Node):
                         f"[TRACKER] seed_pixel expired after {age:.1f}s "
                         f"(stamp_sec={stamp_sec:.3f} tnow={self._pending_seed_pixel_tnow:.3f}) — discarding"
                     )
-                    self._pending_seed_pixel_uv = None
+                    self._pending_seed_pixel_uv = []
                     self._pending_seed_pixel_tnow = None
                 elif (
                     stamp_sec
@@ -1340,12 +1382,13 @@ class Sam2TrackerNode(Node):
                             throttle_duration_sec=0.5,
                         )
                     else:
-                        u_sp, v_sp = self._pending_seed_pixel_uv
-                        self._pending_seed_pixel_uv = None
+                        u_sp, v_sp = self._pending_seed_pixel_uv[0]
+                        extras = self._pending_seed_pixel_uv[1:]
+                        self._pending_seed_pixel_uv = []
                         self._pending_seed_pixel_tnow = None
                         self.get_logger().info(
                             f"[TRACKER] stamp-gate passed (cam_speed={self._hand_cam_speed or 0.0:.3f}), "
-                            f"initializing SAM2 at ({u_sp},{v_sp})"
+                            f"initializing SAM2 at ({u_sp},{v_sp})+{len(extras)}"
                         )
                         self._do_video_predictor_init(
                             u_sp,
@@ -1353,6 +1396,7 @@ class Sam2TrackerNode(Node):
                             self.latest_rgb,
                             self.latest_depth,
                             depth_msg.header,
+                            extra_points=extras or None,
                         )
         # Publish last known mask (or zeros) with this frame's exact timestamp so
         # nvblox ExactTimeSynchronizer (color+mask) always fires on every frame.
@@ -1523,6 +1567,10 @@ class Sam2TrackerNode(Node):
         applied correction angle + reference frame are overlaid so the de-roll can
         be validated visually (objects should stay upright as the wrist rolls)."""
         if not self.visualize:
+            return
+        # The "Hand Upright (de-rolled)" validation window is off unless explicitly
+        # requested; the de-roll *processing* still runs regardless.
+        if name == "Hand Upright (de-rolled)" and not self._show_deroll_debug:
             return
         if roll_angle is not None:
             txt = f"roll={roll_angle:+.1f} deg  ref={self._roll_reference_frame}"
@@ -1716,7 +1764,23 @@ class Sam2TrackerNode(Node):
         except Exception as exc:
             self.get_logger().warn(f"Ignoring invalid seed command JSON: {exc}")
 
+    @staticmethod
+    def _surface_to_centre(p, r):
+        """Push a visible-surface point back by r along this camera's viewing ray (2026-11-25).
+        Depth gives the FRONT surface; other cameras need the object centre (ZED2 seeds missed a 16 px ball by
+        ~14 px from this alone). The point stays on the same pixel of this camera."""
+        n = float(np.linalg.norm(p))
+        return (
+            p
+            if (r is None or r <= 0.0 or n <= 0.0)
+            else np.asarray(p, float) * (1.0 + r / n)
+        )
+
     def _publish_tracking_3d(self, x: float, y: float, z: float, header):
+        if self._hand_object_metric_size is not None:
+            x, y, z = self._surface_to_centre(
+                np.array([x, y, z], float), 0.5 * self._hand_object_metric_size
+            )
         msg = PointStamped()
         msg.header = header
         msg.point.x = float(x)
@@ -1907,15 +1971,7 @@ class Sam2TrackerNode(Node):
         self._hand_disp_bbox = bbox
         self._hand_disp_state = "RELOCALIZING"
 
-        grasp_points_uv = []
-        for g in grasps_1000:
-            if not isinstance(g, list) or len(g) < 2:
-                continue
-            gu = int((g[0] / 1000.0) * orig_w)
-            gv = int((g[1] / 1000.0) * orig_h)
-            grasp_points_uv.append(
-                [max(0, min(orig_w - 1, gu)), max(0, min(orig_h - 1, gv))]
-            )
+        grasp_points_uv = clamp_grasp_points(grasps_1000, orig_w, orig_h)
         if not grasp_points_uv:
             grasp_points_uv = [[(x1 + x2) // 2, (y1 + y2) // 2]]
 
@@ -1979,6 +2035,15 @@ class Sam2TrackerNode(Node):
                     f"Seed depth {z:.2f}m too far from reference {self._reference_seed_depth:.2f}m"
                 )
 
+        # Object centre, not the visible surface (see _surface_to_centre): radius from the VLM bbox at this depth.
+        if self.camera_intrinsics is not None:
+            fx_s, fy_s = self.camera_intrinsics[0], self.camera_intrinsics[1]
+            r_seed = 0.5 * min((x2 - x1) * z / fx_s, (y2 - y1) * z / fy_s)
+            r_seed = min(r_seed, 0.5 * self._secondary_box_metric_max)
+            point_cam = self._surface_to_centre(np.asarray(point_cam, float), r_seed)
+            self.get_logger().info(
+                f"[TRACKER] seed pushed {r_seed * 1000:.0f} mm along the ray to the object centre"
+            )
         # Publish seed 3D for tf_projection to reproject to current frame
         msg_3d = PointStamped()
         msg_3d.header = header  # stamp=T0, frame=hand_cam
@@ -1989,6 +2054,41 @@ class Sam2TrackerNode(Node):
         self.get_logger().info(
             f"[TRACKER] Seed 3D published ({point_cam[0]:.3f}, {point_cam[1]:.3f}, {point_cam[2]:.3f})"
         )
+
+        # Multi-point seed: publish seed_3d for the remaining grasp points (up
+        # to max_seed_points total) so the video init is prompted on several
+        # on-object pixels instead of one ambiguous point. The primary above
+        # keeps the exact baseline path (raise on failure); extras only warn.
+        ordered = [[grasp_u, grasp_v]] + [
+            p for p in grasp_points_uv if p != [grasp_u, grasp_v]
+        ]
+        for gu2, gv2 in ordered[1 : self._max_seed_points]:
+            pt2 = self._pixel_to_camera_point(gu2, gv2, depth_for_seed)
+            if pt2 is None:
+                self.get_logger().warn(
+                    f"[TRACKER] extra seed ({gu2},{gv2}): no depth, skipped"
+                )
+                continue
+            z2 = pt2[2]
+            ratio2 = (
+                z2 / self._reference_seed_depth
+                if self._reference_seed_depth > 0
+                else 999.0
+            )
+            if ratio2 > 2.5 or ratio2 < 0.4:
+                self.get_logger().warn(
+                    f"[TRACKER] extra seed ({gu2},{gv2}): z={z2:.3f}m off reference, skipped"
+                )
+                continue
+            msg2 = PointStamped()
+            msg2.header = header
+            msg2.point.x = float(pt2[0])
+            msg2.point.y = float(pt2[1])
+            msg2.point.z = float(pt2[2])
+            self._seed_3d_pub.publish(msg2)
+            self.get_logger().info(
+                f"[TRACKER] Seed 3D published ({pt2[0]:.3f}, {pt2[1]:.3f}, {pt2[2]:.3f})"
+            )
 
         # Clear snapshot
         self._snapshot_rgb = None
@@ -2010,15 +2110,20 @@ class Sam2TrackerNode(Node):
         # the object is outside the camera FOV after the robot has moved)
         if self._last_mask_shape is not None:
             h, w = self._last_mask_shape
-            margin = 20
+            # 2026-11-25: was margin 20 px. A valid VLM seed near the image edge (ball at v=346 of 360) was rejected on
+            # every 10 Hz republish, so the retrigger never completed and the ZED1 hand thread stayed locked. Only
+            # pixels really outside the image are garbage reprojections.
+            margin = 0
             if not (margin <= u < w - margin and margin <= v < h - margin):
                 self.get_logger().info(
                     f"[TRACKER] seed_pixel rejected: ({u},{v}) out of image bounds ({w}x{h})",
                     throttle_duration_sec=0.5,
                 )
                 return
-        first_pending = self._pending_seed_pixel_uv is None
-        self._pending_seed_pixel_uv = (u, v)
+        first_pending = not self._pending_seed_pixel_uv
+        self._pending_seed_pixel_uv = accumulate_pending(
+            self._pending_seed_pixel_uv, (u, v), self._max_seed_points
+        )
         self._pending_seed_pixel_tnow = t_now
         if first_pending:
             self._pending_seed_pixel_clock_t = self.get_clock().now().nanoseconds * 1e-9
@@ -2049,8 +2154,14 @@ class Sam2TrackerNode(Node):
             return None
         return (u, v)
 
-    def _do_video_predictor_init(self, u: int, v: int, img_pil, depth_np, header):
+    def _do_video_predictor_init(
+        self, u: int, v: int, img_pil, depth_np, header, extra_points=None
+    ):
         """Initialize (or reinitialize) the SAM2 video predictor on the given frame.
+
+        extra_points: additional on-object (u, v) prompts from a multi-point
+        seed — the init mask must cover all of them, which disambiguates
+        part-vs-whole without any box plumbing.
 
         Three modes:
           - First init: lazy-load predictor, full reset of inference_state.
@@ -2095,6 +2206,9 @@ class Sam2TrackerNode(Node):
             init_img_np = np.array(img_up.convert("RGB"))
             pt = M_fwd @ np.array([float(u), float(v), 1.0])
             prompt_uv = [[float(pt[0]), float(pt[1])]]
+            for eu, ev in extra_points or []:
+                pte = M_fwd @ np.array([float(eu), float(ev), 1.0])
+                prompt_uv.append([float(pte[0]), float(pte[1])])
             self._queue_debug_window(
                 "Hand Upright (de-rolled)",
                 cv2.cvtColor(init_img_np, cv2.COLOR_RGB2BGR),
@@ -2104,8 +2218,14 @@ class Sam2TrackerNode(Node):
             M_fwd = None
             init_img_np = img_np
             prompt_uv = [[u, v]]
+            for eu, ev in extra_points or []:
+                prompt_uv.append([eu, ev])
         init_results, _wait, _infer = self._run_sam2_timed(
-            "hand_init", self.video_predictor, init_img_np, points=prompt_uv, labels=[1]
+            "hand_init",
+            self.video_predictor,
+            init_img_np,
+            points=prompt_uv,
+            labels=[1] * len(prompt_uv),
         )
         best_tracked_mask, score = _best_mask_from_results(init_results)
         if best_tracked_mask is None:
@@ -2178,7 +2298,7 @@ class Sam2TrackerNode(Node):
             self.grasp_offset = (0, 0)
 
         # Keep the seed inside the mask so its depth sample is foreground, not the
-        # background behind the object (see _snap_point_into_mask).
+        # background behind the object (see _snap_point_into_mask / Q1 fix).
         snapped = self._snap_point_into_mask(u, v, mask_np)
         grasp_u0, grasp_v0 = snapped if snapped is not None else (mask_u, mask_v)
 
@@ -2276,6 +2396,10 @@ class Sam2TrackerNode(Node):
         tracked_results, _wait, _infer = self._run_sam2_timed(
             "hand", self.video_predictor, img_np
         )
+        if (
+            self._hand_retrigger_pending
+        ):  # a seed command arrived during inference: this result is for the old target
+            return
         best_tracked_mask, score = _best_mask_from_results(tracked_results)
         if best_tracked_mask is not None and M_fwd is not None:
             # Map the upright mask back to the native camera orientation.
@@ -2474,6 +2598,39 @@ class Sam2TrackerNode(Node):
             f"frame={st['cam_frame_id']} size={st['cam_size']}"
         )
 
+    def _secondary_seed_cb(self, msg: String):
+        """Direct VLM seed for one secondary camera: its own bbox, no reprojection. Held for 20 s or until a cold
+        init succeeds; meanwhile the per-frame reprojection may not overwrite init_uv.
+        """
+        try:
+            d = json.loads(msg.data)
+            cam, b = d["cam"], [float(x) for x in d["bbox_1000"]]
+            st = self._secondary_cam_state[cam]
+            w, h = st["cam_size"]
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warn(f"[TRACKER] secondary_seed ignored: {exc}")
+            return
+        box = [
+            b[0] / 1000.0 * w,
+            b[1] / 1000.0 * h,
+            b[2] / 1000.0 * w,
+            b[3] / 1000.0 * h,
+        ]
+        uv = (int(0.5 * (box[0] + box[2])), int(0.5 * (box[1] + box[3])))
+        st["direct_seed"] = {"uv": uv, "box": box, "until": time.time() + 20.0}
+        st["init_uv"], st["init_uv_stamp"] = (
+            uv,
+            None,
+        )  # None: skip the TF-stamp freshness gate (own-image seed)
+        st["needs_reinit"] = True
+        st["lifecycle"] = "COLD"
+        st["warm_tracked_frames"] = 0
+        st["consecutive_seed_count"] = self._secondary_fov_enter_count
+        st["cooldown_until"] = 0.0
+        self.get_logger().info(
+            f"[{cam}] DIRECT VLM seed at {uv} box {[int(x) for x in box]} (no reprojection)"
+        )
+
     def _reproject_target_to_secondary(self, cam: str, stamp_msg):
         """Project the world-fixed target_object into camera `cam` AT the image stamp
         (time-consistent with the frame SAM2 will segment). Returns (u, v, depth_m)
@@ -2582,6 +2739,16 @@ class Sam2TrackerNode(Node):
         if float(msg.point.z) >= 0.0:
             return  # not a force-reinit; per-frame reproject drives normal seeding
         st["needs_reinit"] = True
+        # A VLM re-seed means a (possibly) NEW object: warm memory of the old
+        # object must not pull the new init back onto it (2026-11-21: tennis
+        # ball re-seed at the correct ball pixel still segmented the old
+        # TP-Link box). Force a cold rebuild: full predictor reset, box prompt
+        # and the seed/depth consistency checks all apply again.
+        # NOTE: do not touch the predictor here (this callback runs on the io
+        # thread while the tracking step may be inferring). The init path in
+        # the tracking thread does the full reset itself when not WARM.
+        st["lifecycle"] = "COLD"
+        st["warm_tracked_frames"] = 0
         st["consecutive_seed_count"] = (
             self._secondary_fov_enter_count
         )  # bypass hysteresis
@@ -2804,12 +2971,18 @@ class Sam2TrackerNode(Node):
         # FOV liveness, ARMING hysteresis, expected_depth, and the centroid check.
         if new_frame and frame_hdr is not None:
             frame_seed = self._reproject_target_to_secondary(cam, frame_hdr.stamp)
+            ds = st.get("direct_seed")
+            if ds is not None and now > ds["until"]:
+                st["direct_seed"] = ds = None
             if frame_seed is not None:
                 u_s, v_s, z_s = frame_seed
-                st["init_uv"] = (u_s, v_s)
-                st["init_uv_stamp"] = (
-                    frame_hdr.stamp.sec + frame_hdr.stamp.nanosec * 1e-9
-                )
+                if (
+                    ds is None
+                ):  # a pending direct VLM seed owns init_uv until its cold init succeeds
+                    st["init_uv"] = (u_s, v_s)
+                    st["init_uv_stamp"] = (
+                        frame_hdr.stamp.sec + frame_hdr.stamp.nanosec * 1e-9
+                    )
                 st["expected_depth"] = z_s
                 st["last_seed_time"] = now
                 if not st["tracking_initialized"]:
@@ -3017,6 +3190,11 @@ class Sam2TrackerNode(Node):
                     y2 = min(ih - 1.0, v + half_h)
                     if (x2 - x1) >= 2.0 and (y2 - y1) >= 2.0:
                         init_box = [x1, y1, x2, y2]
+            if (
+                st.get("direct_seed") is not None
+            ):  # own-image VLM box beats the reprojected metric box
+                u, v = st["direct_seed"]["uv"]
+                init_box = list(st["direct_seed"]["box"])
 
             if init_box is not None:
                 results, _wait, _infer = self._run_sam2_timed(
@@ -3148,6 +3326,7 @@ class Sam2TrackerNode(Node):
                 else:
                     st["tracking_initialized"] = True
                     st["needs_reinit"] = False
+                    st["direct_seed"] = None
                     st["_initialized_once"] = True
                     st["_retrigger_pending"] = False
                     st["tracking_frame_count"] = 1

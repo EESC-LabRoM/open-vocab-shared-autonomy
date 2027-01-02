@@ -13,8 +13,9 @@ Subscribed Topics:
 
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image, CameraInfo
+from sensor_msgs.msg import Image, CameraInfo, CompressedImage
 from geometry_msgs.msg import PoseStamped, TransformStamped, Quaternion
+from std_msgs.msg import String as RosString  # FR3: dashboard reset trigger
 import tf2_ros
 from cv_bridge import CvBridge
 import cv2
@@ -22,6 +23,9 @@ import cv2.aruco as aruco
 import mediapipe as mp
 import numpy as np
 import message_filters
+import json  # FR3
+import socket  # FR3
+import time  # FR3: roll freshness for the teleop packet
 
 
 class WristDetector(Node):
@@ -110,9 +114,38 @@ class WristDetector(Node):
         # Set to [0,0,0] to disable offset, or [0.292, 0.0, 0.188] to reference from shoulder
         self.declare_parameter("shoulder_offset", [0.292, 0.0, 0.188])
         self.shoulder_offset = np.array(self.get_parameter("shoulder_offset").value)
+        # FR3 (2026-11-24): body->robot axis map (row-major 3x3; identity = Spot) and the teleop UDP link (0 = off).
+        self.declare_parameter(
+            "axis_map", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        )
+        self.axis_map = np.array(
+            self.get_parameter("axis_map").value, dtype=float
+        ).reshape(3, 3)
+        self.teleop_udp_port = int(self.declare_parameter("teleop_udp_port", 0).value)
+        self.teleop_udp = (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            if self.teleop_udp_port
+            else None
+        )
+        # Debug window (Spot default). The FR3 container has no display: visualize:=false, overlay topic only.
+        self.visualize = bool(self.declare_parameter("visualize", True).value)
 
         # Publisher for wrist pose in body frame
         self.wrist_pose_pub = self.create_publisher(PoseStamped, "/wrist_pose", 10)
+        self.overlay_pub = self.create_publisher(
+            CompressedImage, "/spot_wrist/overlay/compressed", 1
+        )  # FR3: overlay for the dashboard
+        # FR3: dashboard "Re-latch" button. The pure-rejection filters latch the first body they see; if that latch is
+        # garbage (node started with nobody in frame), every later reading is rejected against it and the origin stays
+        # frozen off the body. Any message here drops the latched state so the next frames latch whoever is in view.
+        self.reset_sub = self.create_subscription(
+            RosString, "/spot_wrist/reset", self.reset_tracking, 10
+        )
+        # FR3: dashboard axis switch. "identity" = Spot/paper mapping; "desk" = hand forward -> gripper down
+        # (robot X = body up, Z = -forward). Takes effect on the next frame; the dashboard refuses it while engaged.
+        self.axis_mode_sub = self.create_subscription(
+            RosString, "/spot_wrist/axis_mode", self.axis_mode_callback, 10
+        )
 
         # TF broadcaster for wrist target frame
         self.tf_broadcaster = tf2_ros.TransformBroadcaster(self)
@@ -203,8 +236,16 @@ class WristDetector(Node):
 
         # Hand orientation (roll)
         self.hand_quat = Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)
+        self.hand_quat_time = (
+            None  # last /hand_roll_quat; the roll goes to teleop only while fresh
+        )
         self.hand_roll_sub = self.create_subscription(
             Quaternion, "/hand_roll_quat", self.hand_roll_callback, 10
+        )
+        # FR3: gripper open/close from hand_pose_estimator (/hand_gesture: Open_Palm / Closed_Fist), sent while fresh
+        self.hand_gesture, self.hand_gesture_time = None, None
+        self.hand_gesture_sub = self.create_subscription(
+            RosString, "/hand_gesture", self.hand_gesture_callback, 10
         )
 
         self.get_logger().info("=== Wrist Detector Node Started ===")
@@ -248,6 +289,14 @@ class WristDetector(Node):
     def hand_roll_callback(self, msg):
         """Update hand orientation (roll) from hand_orientation_estimator."""
         self.hand_quat = msg
+        self.hand_quat_time = time.monotonic()
+
+    def hand_gesture_callback(self, msg):
+        if msg.data in (
+            "Open_Palm",
+            "Closed_Fist",
+        ):  # keep the last real gesture; "None" frames between do not reset it
+            self.hand_gesture, self.hand_gesture_time = msg.data, time.monotonic()
 
     def camera_info_callback(self, msg):
         """Store camera info and extract intrinsics."""
@@ -318,6 +367,35 @@ class WristDetector(Node):
         if filtered_value is None:
             return new_value.copy()
         return alpha * new_value + (1 - alpha) * filtered_value
+
+    def reset_tracking(self, _msg=None):
+        """FR3: drop every latched filter state (dashboard Re-latch). The online arm-length scale is kept."""
+        self.prev_landmarks_3d, self.prev_axes = {}, {}
+        self.filtered_origin = self.filtered_axis_x = self.filtered_axis_y = (
+            self.filtered_axis_z
+        ) = None
+        self.filtered_wrist_in_body = self.prev_wrist_in_body = None
+        self.last_valid_origin = self.last_valid_R = None
+        self.body_landmark_rejected = False
+        self.current_r_sh_3d = None
+        self.get_logger().warn(
+            "Tracking reset requested: body frame + wrist filters cleared, next frames re-latch"
+        )
+
+    def axis_mode_callback(self, msg):
+        """FR3: switch the body->robot axis map live (dashboard A/B toggle)."""
+        mode = (msg.data or "").strip().lower()
+        maps = {
+            "identity": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            "desk": [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0],
+        }
+        if mode not in maps:
+            self.get_logger().warn(
+                f"axis_mode: unknown mode {mode!r} (want identity|desk)"
+            )
+            return
+        self.axis_map = np.array(maps[mode], dtype=float).reshape(3, 3)
+        self.get_logger().warn(f"axis_mode -> {mode}")
 
     def apply_jump_filter(self, landmark_name, new_pos):
         """Apply pure rejection jump filter for body landmarks.
@@ -601,6 +679,31 @@ class WristDetector(Node):
                             best_level = "SHOULDERS_ONLY"
                             # up_vec is already set to camera default [0, -1, 0]
 
+                        if best_level in ("FULL_BODY", "TORSO"):
+                            # FR3: a torso landmark can sit on the raised arm in front of the body (the right shoulder
+                            # reads the forearm) and rotate the whole frame. Pull any torso point >10 cm off the torso
+                            # median depth back to that depth along its own camera ray (port of v6 _sanitize_torso_depths).
+                            sh_mid_old = (l_sh_3d + r_sh_3d) / 2
+                            quad = [l_sh_3d, r_sh_3d, l_hp_3d, r_hp_3d]
+                            ref_depth = float(np.median([q[2] for q in quad]))
+                            if 0.3 < ref_depth < 3.0:
+                                quad = [
+                                    (
+                                        q * (ref_depth / q[2])
+                                        if abs(q[2] - ref_depth) > 0.10 and q[2] > 0
+                                        else q
+                                    )
+                                    for q in quad
+                                ]
+                            l_sh_3d, r_sh_3d, l_hp_3d, r_hp_3d = quad
+                            torso_center = (l_sh_3d + r_sh_3d + l_hp_3d + r_hp_3d) / 4
+                            if best_level == "TORSO":
+                                up_vec = (l_sh_3d + r_sh_3d) / 2 - (
+                                    l_hp_3d + r_hp_3d
+                                ) / 2
+                            else:
+                                up_vec = up_vec + (l_sh_3d + r_sh_3d) / 2 - sh_mid_old
+
                         # Common Frame Calculation
                         axis_x = (r_sh_3d - l_sh_3d) / (
                             np.linalg.norm(r_sh_3d - l_sh_3d) + 1e-6
@@ -755,7 +858,10 @@ class WristDetector(Node):
                     if self.online_scale is not None
                     else self.scale_factor
                 )
-                wrist_final = self.filtered_wrist_in_body * scale + self.shoulder_offset
+                wrist_final = (
+                    self.axis_map @ (self.filtered_wrist_in_body * scale)
+                    + self.shoulder_offset
+                )  # FR3: axis_map
 
                 stamp = self.get_clock().now().to_msg()
 
@@ -769,6 +875,44 @@ class WristDetector(Node):
                 ) = wrist_final
                 pose_msg.pose.orientation = self.hand_quat
                 self.wrist_pose_pub.publish(pose_msg)
+                if (
+                    self.teleop_udp is not None
+                ):  # FR3: absolute base-frame target to fr3_input_teleop (v3, position + roll)
+                    ns = stamp.sec * 10**9 + stamp.nanosec
+                    roll_fresh = (
+                        self.hand_quat_time is not None
+                        and time.monotonic() - self.hand_quat_time < 0.35
+                    )
+                    q = self.hand_quat
+                    gesture = (
+                        self.hand_gesture
+                        if self.hand_gesture in ("Open_Palm", "Closed_Fist")
+                        and time.monotonic() - self.hand_gesture_time < 0.35
+                        else None
+                    )
+                    packet = dict(
+                        version=3,
+                        orientation_mode="full_6d",
+                        orientation_reference="absolute",
+                        position_reference="absolute",
+                        frame=self.output_frame,
+                        stamp_ns=ns,
+                        orientation_stamp_ns=ns,
+                        position_valid=True,
+                        orientation_valid=roll_fresh,
+                        position_source="hand_wrist",
+                        p=[float(v) for v in wrist_final],
+                        q=[q.x, q.y, q.z, q.w],
+                        gesture=gesture,
+                        gesture_score=1.0 if gesture else 0.0,
+                    )
+                    try:
+                        self.teleop_udp.sendto(
+                            json.dumps(packet).encode(),
+                            ("127.0.0.1", self.teleop_udp_port),
+                        )
+                    except OSError:
+                        pass
 
                 tf_msg = TransformStamped()
                 tf_msg.header.stamp = stamp
@@ -798,8 +942,17 @@ class WristDetector(Node):
                     )
 
             self.frame_count += 1
-            cv2.imshow("Right Wrist Detection", display_image)
-            cv2.waitKey(1)
+            if self.visualize:
+                cv2.imshow("Right Wrist Detection", display_image)
+                cv2.waitKey(1)
+            ovl = CompressedImage(
+                format="jpeg",
+                data=cv2.imencode(
+                    ".jpg", display_image, [cv2.IMWRITE_JPEG_QUALITY, 80]
+                )[1].tobytes(),
+            )
+            ovl.header = color_msg.header
+            self.overlay_pub.publish(ovl)
 
         except Exception as e:
             self.get_logger().error(f"Error processing image: {str(e)}")

@@ -1,8 +1,8 @@
 # From Perception to Assistance: Open-Vocabulary Shared Autonomy for Robotic Manipulation
 
-Code release for the paper *"From Perception to Assistance: Open-Vocabulary Shared Autonomy for Robotic Manipulation"*.
+Code release for the paper *"From Perception to Assistance: Open-Vocabulary Shared Autonomy for Robotic Manipulation"*, accepted for publication in IEEE Robotics and Automation Letters (RA-L).
 
-The stack implements vision-based shared-control teleoperation of a quadruped mobile manipulator (Boston Dynamics Spot with the 6-DoF Spot Arm). A calibration-free camera interface decodes operator intent, an open-vocabulary perception pipeline grounds a free-form text prompt into a 3D grasp frame, and a GPU-accelerated model-predictive controller tracks the (potential-field assisted) reference under self- and environment-collision constraints built from onboard volumetric mapping. An autonomous mode can be gesture-triggered to complete the grasp on the same grounded target.
+The stack implements vision-based shared-control teleoperation of a quadruped mobile manipulator (Boston Dynamics Spot with the 6-DoF Spot Arm). A calibration-free camera interface decodes operator intent, an open-vocabulary perception pipeline grounds a free-form text prompt into a 3D grasp frame, and a GPU-accelerated model-predictive controller tracks the (potential-field assisted) reference under self- and environment-collision constraints built from onboard volumetric mapping. An autonomous mode can be gesture-triggered to complete the grasp on the same grounded target. The framework is also deployed on a fixed-base arm, the Franka Research 3 (see `franka/`).
 
 Project page: [https://perception-to-assistance.github.io](https://perception-to-assistance.github.io)
 
@@ -31,6 +31,7 @@ The operator is tracked with a ZED 2i RGB-D camera and MediaPipe, with no wearab
 | II-E Potential-field assistance | Attractive field toward the grasp frame (inside the MPC node goal update) | `spot_operation_ros2/curobo_mpc_node.py` |
 | II-F Autonomous execution | Gesture-triggered mode switch; the MPC tracks the grasp frame directly; gripper control | `spot_operation_ros2/curobo_mpc_node.py`, `control_mode_switcher.py`, `gripper_controller.py` |
 | Simulation | Isaac Sim warehouse demo: Spot + arm driven by the locomanipulation policy (TorchScript), ROS 2 bridged | `isaac-sim_ws/spot_warehouse/` |
+| Fixed-base deployment | Franka Research 3: MPC node and configuration, teleoperation node with the gamepad baseline; the nodes above run with FR3 parameters | `franka/` (see `franka/README.md`) |
 
 `fake_wrist_target.py` publishes a synthetic operator reference for bench tests without the camera interface.
 
@@ -39,6 +40,7 @@ The operator is tracked with a ZED 2i RGB-D camera and MediaPipe, with no wearab
 The experiments in the paper use:
 
 - Boston Dynamics Spot with the 6-DoF Spot Arm and gripper camera
+- Franka Research 3 with the Franka Hand, for the fixed-base deployment
 - ZED 2i RGB-D camera facing the operator
 - A single NVIDIA GPU running the full onboard-facing stack (nvblox mapping, cuRobo MPC, SAM 2 trackers) plus the vLLM server for Qwen3-VL-4B-Instruct
 
@@ -264,14 +266,15 @@ network access.
 If you use this code in your research, please cite the paper:
 
 ```bibtex
-@misc{dasilva2026perceptionassistanceopenvocabularyshared,
-      title={From Perception to Assistance: Open-Vocabulary Shared Autonomy for Robotic Manipulation}, 
-      author={Murilo Vinicius da Silva and Ricardo V. Godoy and Juliano Negri and Gustavo J. G. Lahr and Ranulfo Bezerra and Marcelo Becker},
-      year={2026},
-      eprint={2607.17323},
-      archivePrefix={arXiv},
-      primaryClass={cs.RO},
-      url={https://arxiv.org/abs/2607.17323}, 
+@article{dasilva2026perception,
+  title   = {From Perception to Assistance: Open-Vocabulary Shared Autonomy for Robotic Manipulation},
+  author  = {Da Silva, Murilo Vinicius and Hipólito Carvalho, Matheus and
+             Negri, Juliano and Giardini Lahr, Gustavo Jose and
+             Bezerra, Ranulfo and Godoy, Ricardo V. and Becker, Marcelo},
+  journal = {IEEE Robotics and Automation Letters},
+  year    = {2026},
+  note    = {Accepted for publication},
+  url     = {https://arxiv.org/abs/2607.17323}
 }
 ```
 
