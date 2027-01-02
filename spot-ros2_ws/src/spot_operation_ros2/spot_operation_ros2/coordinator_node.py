@@ -51,6 +51,14 @@ class CoordinatorNode(Node):
         self._last_relocalize_attempt = 0.0
         self._seed_apply_deadline = 0.0
         self._current_prompt_change_id = 0
+        # A prompt-change relocalize that fails (VLM rate limit, timeout, service down) is retried with backoff;
+        # without it one failure leaves the new prompt without a seed.
+        self._prompt_retry_delays = [3.0, 6.0, 12.0]
+        self._prompt_retry_at = None
+        self._prompt_attempt = 0
+        self._prompt_pending = (
+            False  # a prompt-change relocalize has not produced a seed yet
+        )
         self._tracking_sub = self.create_subscription(
             String, tracking_state_topic, self._tracking_state_cb, 10
         )
@@ -74,12 +82,16 @@ class CoordinatorNode(Node):
     def _prompt_change_cb(self, msg: String):
         """Handle prompt change notifications from VLM node."""
         new_id = int(msg.data)
-        if new_id > self._current_prompt_change_id:
-            self._current_prompt_change_id = new_id
-            self.get_logger().info(
-                f"[COORD] Prompt change detected (id={new_id}), triggering VLM"
-            )
-            self._request_vlm_relocalize()
+        # Every message is a change: the VLM node publishes the id once per real prompt change. No id ordering:
+        # the VLM node restarts its counter at 1, so a `>` gate drops every change after a VLM node restart.
+        self._current_prompt_change_id = new_id
+        self._prompt_attempt = 0
+        self._prompt_retry_at = None
+        self._prompt_pending = True
+        self.get_logger().info(
+            f"[COORD] Prompt change detected (id={new_id}), triggering VLM"
+        )
+        self._request_vlm_relocalize()
 
     def _request_vlm_relocalize(self):
         """Trigger VLM relocalization request."""
@@ -88,6 +100,7 @@ class CoordinatorNode(Node):
             self.state = "DEGRADED"
             self.get_logger().warn("[COORD] VLM service unavailable")
             self._publish_state()
+            self._schedule_prompt_retry("VLM service unavailable")
             return
         self._last_relocalize_attempt = now
         self._vlm_inflight = True
@@ -97,6 +110,25 @@ class CoordinatorNode(Node):
         fut = self._vlm_client.call_async(Trigger.Request())
         fut.add_done_callback(self._handle_vlm_result)
 
+    def _schedule_prompt_retry(self, why):
+        """Retry a failed prompt-change relocalize (3/6/12 s backoff); no-op once the budget is spent."""
+        if not self._prompt_pending:
+            return
+        if self._prompt_attempt >= len(self._prompt_retry_delays):
+            self._prompt_pending = False
+            if self._prompt_attempt:
+                self.get_logger().warn(
+                    f"[COORD] prompt-change relocalize gave up after {self._prompt_attempt} retries: {why}"
+                )
+            return
+        delay = self._prompt_retry_delays[self._prompt_attempt]
+        self._prompt_attempt += 1
+        self._prompt_retry_at = time.time() + delay
+        self.get_logger().warn(
+            f"[COORD] prompt-change relocalize failed ({why[:120]}); retry "
+            f"{self._prompt_attempt}/{len(self._prompt_retry_delays)} in {delay:.0f} s"
+        )
+
     def _publish_state(self):
         state_msg = String()
         state_msg.data = self.state
@@ -104,6 +136,13 @@ class CoordinatorNode(Node):
 
     def _tick(self):
         now = time.time()
+        if (
+            self._prompt_retry_at is not None
+            and now >= self._prompt_retry_at
+            and not self._vlm_inflight
+        ):
+            self._prompt_retry_at = None
+            self._request_vlm_relocalize()
         if self.tracking_state == "TRACKING":
             self.state = "TRACKING"
             return
@@ -141,14 +180,20 @@ class CoordinatorNode(Node):
         except Exception as exc:
             self.state = "DEGRADED"
             self.get_logger().warn(f"Relocalize call failed: {exc}")
+            self._schedule_prompt_retry(str(exc))
             return
         if result is None or not result.success:
             self.state = "DEGRADED"
+            self._schedule_prompt_retry(
+                (result.message if result is not None else "") or "no result"
+            )
             return
         # Seed is published by vlm_relocalize_node directly on /perception/seed_command,
         # so the manual service path also drives the full pipeline. Coordinator only
         # tracks the grace window and state here.
         self._seed_apply_deadline = time.time() + self.seed_apply_grace_sec
+        self._prompt_retry_at = None
+        self._prompt_pending = False
         self.state = "IDLE"
 
 

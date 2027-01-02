@@ -12,15 +12,50 @@ from sensor_msgs.msg import CameraInfo
 from std_msgs.msg import Float64, String
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
+# Robot presets: every Spot-dialect default in one table so the same node runs
+# the FR3 bench with -p robot:=franka. Explicit -p values always win over the
+# preset (they replace the declare default). "spot" is the untouched baseline.
+ROBOT_PRESETS = {
+    "spot": {
+        "target_parent_frame": "vision",
+        "camera_info_topic": "/hand/camera_info",
+        "hand_camera_frame": "hand_color_image_sensor",
+        "camera_speed_reference_frame": "vision",
+        "camera_speed_topic": "/hand/camera_speed",
+        "secondary_cameras": "",
+        "secondary_camera_info_topic_pattern": "/{cam}/camera_info",
+    },
+    "franka": {
+        "target_parent_frame": "fr3_link0",
+        "camera_info_topic": "/zed1/zed_node/depth/camera_info",
+        "hand_camera_frame": "zed1_left_camera_frame_optical",
+        "camera_speed_reference_frame": "fr3_link0",
+        "camera_speed_topic": "/zed1/camera_speed",
+        "secondary_cameras": "",
+        "secondary_camera_info_topic_pattern": "/{cam}/zed_node/depth/camera_info",
+    },
+}
+
+
+def robot_preset(robot):
+    try:
+        return ROBOT_PRESETS[robot]
+    except KeyError:
+        raise ValueError(
+            f"robot must be one of {sorted(ROBOT_PRESETS)} (got {robot!r})"
+        )
+
 
 class TFProjectionNode(Node):
     def __init__(self):
         super().__init__("tf_projection_node")
+        self.declare_parameter("robot", "spot")
+        preset = robot_preset(str(self.get_parameter("robot").value))
         self.declare_parameter("tracking_3d_topic", "/tracking_3d_point")
         self.declare_parameter("tracking_state_topic", "/tracking_state")
         self.declare_parameter("target_pose_topic", "/target_pose")
         self.declare_parameter("target_frame_name", "target_object")
-        self.declare_parameter("target_parent_frame", "vision")
+        self.declare_parameter("target_parent_frame", preset["target_parent_frame"])
         self.declare_parameter("hold_last_target_on_lost", True)
         self.declare_parameter("target_publish_hz", 30.0)
         self.declare_parameter("target_ema_alpha", 0.1)
@@ -36,17 +71,20 @@ class TFProjectionNode(Node):
         self.declare_parameter("tf_past_tolerance_sec", 0.2)
         self.declare_parameter("tf_lookup_timeout_sec", 1.0)
         self.declare_parameter("tf_buffer_cache_time_sec", 120.0)
-        self.declare_parameter("secondary_cameras", "")
+        self.declare_parameter("secondary_cameras", preset["secondary_cameras"])
         self.declare_parameter(
             "reloc_reference_tolerance_m", 0.4
         )  # max dist from first detection to accept re-seed
-        self.declare_parameter("camera_info_topic", "/hand/camera_info")
+        self.declare_parameter("camera_info_topic", preset["camera_info_topic"])
         self.declare_parameter(
-            "secondary_camera_info_topic_pattern", "/{cam}/camera_info"
+            "secondary_camera_info_topic_pattern",
+            preset["secondary_camera_info_topic_pattern"],
         )
-        self.declare_parameter("hand_camera_frame", "hand_color_image_sensor")
-        self.declare_parameter("camera_speed_reference_frame", "vision")
-        self.declare_parameter("camera_speed_topic", "/hand/camera_speed")
+        self.declare_parameter("hand_camera_frame", preset["hand_camera_frame"])
+        self.declare_parameter(
+            "camera_speed_reference_frame", preset["camera_speed_reference_frame"]
+        )
+        self.declare_parameter("camera_speed_topic", preset["camera_speed_topic"])
         self.declare_parameter("camera_speed_hz", 15.0)
         self.declare_parameter("secondary_reinit_speed_gate_m_s", 0.1)
         self.declare_parameter("seed_pixel_publish_hz", 10.0)
@@ -483,6 +521,12 @@ class TFProjectionNode(Node):
 
         # Store vision-frame position for geometry depth fallback (object is stationary in world)
         self._last_vision_pt = (odom_x, odom_y, odom_z)
+        # A VLM (re)seed is authoritative for the world-fixed object: re-latch
+        # target_object to it NOW. Otherwise the tracking_3d jump gate holds
+        # the previous object for ~8 readings, and a secondary camera that
+        # force-reinits in that window reprojects the OLD object.
+        self._ema_target = (float(odom_x), float(odom_y), float(odom_z))
+        self._jump_count = 0
         # Store hand frame for continuous republisher (TTL activated only after
         # successful in-bounds reproject below — prevents the republisher from
         # producing edge-of-FOV garbage when the object has left the camera view).
@@ -503,7 +547,8 @@ class TFProjectionNode(Node):
 
         t_now_stamp_sec = t_now.header.stamp.sec + t_now.header.stamp.nanosec * 1e-9
         dt = t_now_stamp_sec - t0_stamp_sec
-        if abs(dt) > 8.0:
+        # stamp 0 = an all-static chain (fixed cameras, e.g. the FR3 bench ZEDs): valid at any time, nothing is stale
+        if t_now_stamp_sec > 0.0 and abs(dt) > 8.0:
             self.get_logger().warn(
                 f"[TF] T0→T_now interval too large ({dt:.1f}s, |dt| > 8.0s), discarding stale reprojection"
             )

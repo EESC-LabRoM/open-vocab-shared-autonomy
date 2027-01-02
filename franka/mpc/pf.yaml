@@ -1,0 +1,17 @@
+# Potential-field and held-object parameters of the MPC node.
+fr3_joystick_mpc:
+  ros__parameters:
+    pf_mode: grasp
+    pf_dist_from: hand
+    pf_radius_m: 0.15   # 2026-11-26: PF too strong at 0.30; live-tunable now (set_parameters)
+    pf_full_radius_m: 0.03
+    pf_max_weight: 1.0
+    pf_max_weight_rot: 1.0
+    pf_weight_rate: 1.5
+    pf_rot_m_per_rad: 0.03
+    pf_grasp_timeout_s: 0.5
+    held_attach: true
+    target_clear_box_topic: /target_object/clear_box
+    extra_collision_sphere_buffer: 0.0
+    pf_intent_escape_m: 0.10   # 2026-11-16 stick-wins gate (3 cm was too twitchy); 0 = off
+    pf_intent_reengage_m: 0.03
