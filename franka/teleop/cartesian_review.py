@@ -8,18 +8,18 @@ import numpy as np
 from teleop_mapping import _quat_mul,palm_normal
 
 PROFILES={
- 'full_6d':dict(translation=(1,1,1),rotation='full',label='Translação e orientação combinadas'),
+ 'full_6d':dict(translation=(1,1,1),rotation='full',label='Combined translation and orientation'),
  'free':dict(translation=(1,1,1),rotation='roll',label='Movimento livre'),
- 'neutral':dict(translation=(0,0,0),rotation=None,label='Parado'),
- 'horizontal':dict(translation=(0,1,0),rotation=None,label='Esquerda/direita → só horizontal X'),
- 'height':dict(translation=(0,0,1),rotation=None,label='Frente/trás → só altura Y'),
- 'reach':dict(translation=(1,0,0),rotation=None,label='Cima/baixo → só alcance Z'),
- 'roll':dict(translation=(0,0,0),rotation='roll',label='Giro no plano → só giro da garra'),
- 'pitch':dict(translation=(0,0,0),rotation='pitch',label='Inclinar dedos → só inclinação da garra'),
- 'yaw':dict(translation=(0,0,0),rotation='yaw',label='Virar palma → só giro lateral da garra'),
- 'gripper':dict(translation=(0,0,0),rotation=None,label='Abrir/fechar → só garra'),
- 'cross':dict(translation=(1,1,0),rotation=None,label='Cruz → horizontal X e alcance Z'),
- 'translation':dict(translation=(1,1,1),rotation=None,label='Translação e garra; orientação fixa')}
+ 'neutral':dict(translation=(0,0,0),rotation=None,label='Still'),
+ 'horizontal':dict(translation=(0,1,0),rotation=None,label='Left/right → horizontal X only'),
+ 'height':dict(translation=(0,0,1),rotation=None,label='Forward/back → height Y only'),
+ 'reach':dict(translation=(1,0,0),rotation=None,label='Up/down → reach Z only'),
+ 'roll':dict(translation=(0,0,0),rotation='roll',label='In-plane turn → gripper roll only'),
+ 'pitch':dict(translation=(0,0,0),rotation='pitch',label='Tilt fingers → gripper pitch only'),
+ 'yaw':dict(translation=(0,0,0),rotation='yaw',label='Turn palm → gripper yaw only'),
+ 'gripper':dict(translation=(0,0,0),rotation=None,label='Open/close → gripper only'),
+ 'cross':dict(translation=(1,1,0),rotation=None,label='Cross → horizontal X and reach Z'),
+ 'translation':dict(translation=(1,1,1),rotation=None,label='Translation and gripper; fixed orientation')}
 STAGES=['neutral','roll','pitch','yaw','height','horizontal','reach','gripper','cross','translation','translation','translation']
 
 def exercise_profile(source_id):
