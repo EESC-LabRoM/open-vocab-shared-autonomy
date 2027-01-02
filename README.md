@@ -31,7 +31,7 @@ The operator is tracked with a ZED 2i RGB-D camera and MediaPipe, with no wearab
 | II-E Potential-field assistance | Attractive field toward the grasp frame (inside the MPC node goal update) | `spot_operation_ros2/curobo_mpc_node.py` |
 | II-F Autonomous execution | Gesture-triggered mode switch; the MPC tracks the grasp frame directly; gripper control | `spot_operation_ros2/curobo_mpc_node.py`, `control_mode_switcher.py`, `gripper_controller.py` |
 | Simulation | Isaac Sim warehouse demo: Spot + arm driven by the locomanipulation policy (TorchScript), ROS 2 bridged | `isaac-sim_ws/spot_warehouse/` |
-| Fixed-base deployment | Franka Research 3: MPC node and configuration, teleoperation node with the gamepad baseline; the nodes above run with FR3 parameters | `franka/` (see `franka/README.md`) |
+| Fixed-base deployment | Franka Research 3: MPC node and configuration, teleoperation with the gamepad baseline, grasp generation (GraspGenX), workspace map, camera calibration and arm control; the nodes above run with FR3 parameters | `franka/` (see `franka/README.md`) |
 
 `fake_wrist_target.py` publishes a synthetic operator reference for bench tests without the camera interface.
 

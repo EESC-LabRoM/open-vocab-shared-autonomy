@@ -1,9 +1,9 @@
 # Franka Research 3 deployment
 
 The fixed-base deployment of the framework (paper section "Deployment on a Fixed-Base Manipulator"). Operator
-tracking, grounding and segmentation run on the same nodes as the Spot, selected by parameters. This folder holds only
-what has no Spot counterpart: the MPC node as extended for the FR3 with its configuration, and the teleoperation node
-with the gamepad baseline.
+tracking, grounding and segmentation run on the same nodes as the Spot, selected by parameters. This folder holds what has
+no Spot counterpart: the MPC node as extended for the FR3, the teleoperation node with the gamepad baseline, the grasp
+generation, the map of the workspace, the camera calibration and the link to the arm controller.
 
 ## Files
 
@@ -16,6 +16,16 @@ with the gamepad baseline.
 | `mpc/pf.yaml` | potential-field and held-object parameters |
 | `teleop/fr3_input_teleop.py` | teleoperation node. `input_source:=joystick` is the gamepad baseline, `input_source:=zed` follows the operator wrist. Imports `joystick_grasp.py` (autonomous grasp on a button), `held_fit.py`, `cartesian_review.py`, `teleop_mapping.py` and `curobo_start.py` |
 | `teleop/fr3_joy_teleop.yaml` | its parameters |
+| `control/fr3_arm_jtc.yaml` | joint trajectory controller `fr3_arm_controller` |
+| `control/direct_topic_fwd.py` | passes the MPC command to the controller only while the operator is engaged |
+| `control/stick_goal_relay.py` | turns the teleoperation target (fingertips) into the MPC goal (`fr3_hand`) |
+| `control/fr3_home.py` | joint-space return to the home pose, started by the teleoperation node. Imports `fr3_kin.py` |
+| `mapping/robot_segmenter.py` | removes the arm from the depth images (cuRobo `RobotSegmenter`) |
+| `mapping/mask_sync.py` | pairs the SAM 2 mask with every depth frame for nvblox |
+| `mapping/nvblox_fr3.yaml` | nvblox parameters: 2 cm voxels, one static camera, the target in the dynamic layer |
+| `mapping/camera_tf.py` | publishes the calibrated camera pose |
+| `calibration/capture_pose.py`, `fit.py`, `calib_check.py` | camera-to-base calibration against the arm, and its check |
+| `grasp/grasp_node.py` | object cloud, GraspGenX, selection, and the grasp goal. Uses `grasp_infer.py` and `grasp_select.py` |
 
 ## Shared nodes on the FR3
 
@@ -45,9 +55,33 @@ With the default parameters the shared nodes behave as on the Spot, except:
 - `coordinator_node.py`: every prompt change triggers grounding (no ordering of the change ids), and a failed
   grounding after a prompt change is retried after 3, 6 and 12 s.
 
-## Running the two FR3 nodes
+## Running the FR3 nodes
+
+All commands run from this folder.
 
 ```bash
+# Driver (franka_ros2, ROS 2 Jazzy) and controller
+ros2 launch franka_bringup franka.launch.py robot_type:=fr3 robot_ip:=<ROBOT_IP> load_gripper:=true
+ros2 run controller_manager spawner fr3_arm_controller -p control/fr3_arm_jtc.yaml
+python3 control/direct_topic_fwd.py
+python3 control/stick_goal_relay.py
+
+# Camera pose, with the file written by calibration/fit.py. Run the ZED wrapper of zed1 with publish_tf:=false
+python3 mapping/camera_tf.py --calib extrinsic_zed1.json --cam zed1
+
+# Map. --depth-scale is the depth_scale of the same file. robot_segmenter.py needs the cuRobo environment
+python3 mapping/robot_segmenter.py --robot $PWD/mpc/fr3_vcap1.2_acc10.yml --depth-scale <depth_scale>
+python3 mapping/mask_sync.py
+ros2 run nvblox_ros nvblox_node --ros-args --params-file mapping/nvblox_fr3.yaml -r __node:=nvblox_curobo \
+  -r camera_0/depth/image:=/franka_seg/depth -r camera_0/depth/camera_info:=/zed1/zed_node/depth/camera_info \
+  -r camera_0/color/image:=/zed1/zed_node/rgb/image_rect_color \
+  -r camera_0/color/camera_info:=/zed1/zed_node/rgb/camera_info \
+  -r camera_0/mask/image:=/target_mask -r camera_0/mask/camera_info:=/zed1/zed_node/depth/camera_info
+
+# Grasp generation. Plan again for every new target
+python3 grasp/grasp_node.py --graspgen-python <GraspGenX>/.venv/bin/python
+ros2 service call /grasp_node/plan std_srvs/srv/Trigger
+
 # MPC (cuRobo environment). mpc_override.yml must sit next to the robot configuration.
 python3 mpc/curobo_mpc_node.py --ros-args -r __node:=fr3_joystick_mpc \
   -r /wrist_pose:=/fr3_joystick_mpc/wrist_goal -r /arm/joint_command:=/fr3_joystick_mpc/joint_preview \
@@ -68,21 +102,45 @@ python3 teleop/fr3_input_teleop.py --ros-args --params-file teleop/fr3_joy_teleo
   -p controller:=fr3_curobo -p direct_mpc:=true
 ```
 
+## Grasp generation
+
+`grasp_node.py` cuts the target out of the robot-free depth with the SAM 2 mask and sends the point cloud to
+[GraspGenX](https://github.com/NVlabs/GraspGenX) with the `franka_panda` gripper. The score of a candidate is its
+confidence times how centred it is on the object times how much of the object lies between the fingertips. Approaches
+far from vertical are left out while enough others remain. The best candidate goes to `/quick_grasp_target` (the
+autonomous grasp of `joystick_grasp.py`) and `/grasp_target` (the potential field of the MPC), and moves with the object
+until the next plan. `python3 grasp/tests/test_grasp_rank.py` tests the selection without a robot or a GPU.
+
+## Camera calibration
+
+The workspace camera is static. `fit.py` aligns its depth with the visual meshes of the arm over several arm poses, and
+fits the camera pose together with a depth scale. Any other method works too, as long as it gives `T_base_cam`, the 4x4
+pose of the left optical frame in `fr3_link0`.
+
+```bash
+# Once: fr3.urdf is the one cuRobo uses (see below), the meshes come from franka_description
+cp <curobo>/content/assets/robot/fr3_description/fr3.urdf calibration/fr3.urdf
+git clone -b 2.9.0 https://github.com/frankarobotics/franka_description calibration/meshes/franka_description
+
+# At least 4 arm poses (we used 10), spread over the workspace and in view of the camera. Hold the arm still
+python3 calibration/capture_pose.py run1 P0
+python3 calibration/capture_pose.py run1 P1
+# rough.json: {"T_base_cam": [[...], [...], [...], [0, 0, 0, 1]]}, within about 10 cm of the truth
+python3 calibration/fit.py run1 --init rough.json --table-z <table height in fr3_link0>
+
+# Later: is it still right?
+python3 calibration/capture_pose.py check now
+python3 calibration/calib_check.py check now --calib run1/extrinsic_zed1.json --table-z <table height in fr3_link0>
+```
+
+With a table that is not at z = 0, also pass `--z-floor <table height + 0.015>` to `grasp_node.py`.
+
 ## Not in this repository
 
 - **cuRobo assets.** The robot configuration names `robot/fr3_description/fr3.urdf` and `spheres/fr3_mesh.yml` inside
   cuRobo's content tree: put the `fr3` URDF with the Franka Hand from franka_description 2.9.0 under
   `content/assets/robot/fr3_description/` and copy `mpc/spheres/fr3_mesh.yml` to `content/configs/robot/spheres/`.
-- **Driver and controller.** franka_ros2 (`franka_bringup`, `robot_type:=fr3`) with a joint trajectory controller,
-  `fr3_arm_controller`. A forwarder passes the one-point trajectory of the MPC (`/fr3_joystick_mpc/joint_preview`) to
-  `/fr3_arm_controller/joint_trajectory` while `/teleop/engaged` is true. A relay turns the teleoperation target
-  (`/fr3_curobo/equilibrium_pose`, fingertip frame) into the MPC goal (`/fr3_joystick_mpc/wrist_goal`, `fr3_hand`,
-  0.1034 m behind the fingertip frame).
-- **Mapping.** `nvblox_node` of Isaac ROS nvblox, run as `nvblox_curobo` in frame `fr3_link0`: 2 cm voxels, the
-  workspace camera, `mapping_type:=human_with_static_tsdf` with the SAM 2 masks as the dynamic layer. The arm is removed from
-  the depth images with cuRobo's `RobotSegmenter` before integration.
-- **Camera calibration.** The workspace camera is static. Its base-to-camera transform comes from a calibration against
-  the arm and is published as a static transform.
-- **Grasp generation.** GraspGen runs on the segmented point cloud of the target. The selected grasp is published as
-  `/grasp_target` (the potential field of the MPC) and `/quick_grasp_target` (the autonomous grasp of
-  `joystick_grasp.py`).
+- **Third-party packages**, to install from their authors: [franka_ros2](https://github.com/frankarobotics/franka_ros2),
+  [Isaac ROS nvblox](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_nvblox) 3.2, GraspGenX with its model weights, and
+  [cuRobo](https://github.com/NVlabs/curobo).
+- **Our camera pose.** It is specific to our cell.
